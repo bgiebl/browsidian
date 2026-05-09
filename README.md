@@ -26,6 +26,8 @@ It supports four working modes:
 - **Preview mode** (basic Markdown → HTML) when not focused; click to edit Markdown
 - Non-`.md` files show "File not supported" in preview
 - Obsidian **wikilinks** in preview: `[[Note]]`, `[[Note|Alias]]` (click to navigate)
+- Image embeds in preview: `![alt](image.png)` and Obsidian-style `![[image.png]]` (server mode; other modes coming)
+- Insert images into a note by **drag & drop** (from your file manager) or **paste** (from clipboard). The image is saved to the vault root and an `![[…]]` link is inserted at the cursor. Drag uses the original filename (with `-1`, `-2` on collision); paste uses `Pasted image YYYYMMDDHHMMSS.<ext>`. Server mode only for now.
 - Basic Markdown tables in preview
 - Drag & drop a file onto a folder to move it
 - Click a folder to select it (used as default destination for new files/folders)
@@ -103,6 +105,16 @@ Troubleshooting:
 - If Dropbox connect fails with an HTTP error, check the status bar message (it includes the backend error body when available).
 - The Dropbox folder path is a Dropbox path (e.g. `/Apps/ObsidianVault`), not a local path like `/Applications/...`.
 - If the folder doesn’t exist, the app can create it for you (optional prompt).
+
+## Tests
+
+Backend tests use Node's built-in test runner (Node 18+, no extra dependencies):
+
+```bash
+npm test
+```
+
+This spawns the server against a temp-dir vault, exercises every `/api/*` route (including path-traversal protection and the base64 upload roundtrip), then tears it down.
 
 ## Contributing (GitHub workflow)
 
@@ -182,6 +194,7 @@ The preview is intentionally simple (no external dependencies). It supports:
 - Images: `![alt](/img/browsidian.png)`
 - Tables (header + separator row)
 - Obsidian wikilinks: `[[Note]]`, `[[Note|Alias]]`
+- Image embeds: `![alt](path/to/image.png)` and Obsidian-style `![[image.png]]`. Bare filenames are resolved against a vault-wide image index (matches Obsidian); path-qualified embeds use the path as-is. Pipe value sets width: `![[image.png|400]]` (or `WxH`, e.g. `![[image.png|400x300]]`); non-numeric pipe values are treated as alt text. Default max width 720px in the preview pane. Supported extensions: `png`, `jpg`/`jpeg`, `gif`, `webp`, `svg`. Image display currently works in **Server mode** only; Browser, Demo and Dropbox support is coming.
 
 Notes:
 

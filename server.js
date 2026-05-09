@@ -112,12 +112,27 @@ async function readFileUtf8(vaultReal, fileRel) {
   return await fsp.readFile(abs, "utf8");
 }
 
+async function statVaultFile(vaultReal, fileRel) {
+  const abs = ensureInsideVault(vaultReal, fileRel);
+  const st = await fsp.stat(abs);
+  if (!st.isFile()) throw Object.assign(new Error("Not a file"), { statusCode: 400 });
+  return { abs, size: st.size };
+}
+
 async function writeFileUtf8(vaultReal, fileRel, content) {
   const abs = ensureInsideVault(vaultReal, fileRel);
   const dir = path.dirname(abs);
   const dirSt = await fsp.stat(dir);
   if (!dirSt.isDirectory()) throw Object.assign(new Error("Parent is not a directory"), { statusCode: 400 });
   await fsp.writeFile(abs, content, "utf8");
+}
+
+async function writeFileBytes(vaultReal, fileRel, buffer) {
+  const abs = ensureInsideVault(vaultReal, fileRel);
+  const dir = path.dirname(abs);
+  const dirSt = await fsp.stat(dir);
+  if (!dirSt.isDirectory()) throw Object.assign(new Error("Parent is not a directory"), { statusCode: 400 });
+  await fsp.writeFile(abs, buffer);
 }
 
 async function moveFile(vaultReal, fromRel, toRel) {
@@ -153,6 +168,8 @@ function guessContentType(filePath) {
   if (ext === ".svg") return "image/svg+xml";
   if (ext === ".png") return "image/png";
   if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".gif") return "image/gif";
+  if (ext === ".webp") return "image/webp";
   if (ext === ".ico") return "image/x-icon";
   return "application/octet-stream";
 }
@@ -466,8 +483,21 @@ async function main() {
           return json(res, 200, { path: filePath, content });
         }
 
+        if (req.method === "GET" && reqUrl.pathname === "/api/file") {
+          const filePath = reqUrl.searchParams.get("path");
+          if (!filePath) return json(res, 400, { error: "Missing path" });
+          const { abs, size } = await statVaultFile(vaultReal, filePath);
+          res.writeHead(200, {
+            "Content-Type": guessContentType(abs),
+            "Content-Length": size,
+            "Cache-Control": "no-store"
+          });
+          fs.createReadStream(abs).pipe(res);
+          return;
+        }
+
         if (req.method === "PUT" && reqUrl.pathname === "/api/write") {
-          const bodyBuf = await readBody(req);
+          const bodyBuf = await readBody(req, 25 * 1024 * 1024);
           let payload;
           try {
             payload = JSON.parse(bodyBuf.toString("utf8") || "{}");
@@ -477,7 +507,17 @@ async function main() {
           if (!payload || typeof payload.path !== "string" || typeof payload.content !== "string") {
             return json(res, 400, { error: "Expected { path, content }" });
           }
-          await writeFileUtf8(vaultReal, payload.path, payload.content);
+          if (payload.encoding === "base64") {
+            let buf;
+            try {
+              buf = Buffer.from(payload.content, "base64");
+            } catch {
+              return json(res, 400, { error: "Invalid base64" });
+            }
+            await writeFileBytes(vaultReal, payload.path, buf);
+          } else {
+            await writeFileUtf8(vaultReal, payload.path, payload.content);
+          }
           return json(res, 200, { ok: true });
         }
 

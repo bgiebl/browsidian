@@ -473,6 +473,11 @@ body {
   outline: none;
 }
 
+.preview-body {
+  max-width: 720px;
+  margin: 0 auto;
+}
+
 [data-theme="light"] .preview {
   background: var(--panel);
 }
@@ -513,10 +518,10 @@ body {
 }
 
 .preview img {
-  max-width: 100%;
+  max-width: min(100%, 720px);
   height: auto;
   display: block;
-  margin: 0.8em auto;
+  margin: 0.8em 0;
   border-radius: var(--radius-surface);
   border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
   background: color-mix(in srgb, var(--panel) 92%, transparent);

@@ -55,7 +55,8 @@ const state = {
   autosaveQueued: false,
   draggingPath: null,
   fileIndex: null,
-  fileIndexPromise: null
+  fileIndexPromise: null,
+  assetIndex: null
 };
 
 const IGNORED_DIRS = new Set([".obsidian", ".git", "node_modules", ".trash", ".DS_Store"]);
@@ -534,29 +535,122 @@ const vaultHandleStore = (() => {
   return { get, set, clear };
 })();
 
-function escapeHtml(s) {
-  return (s ?? "")
-    .toString()
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+// Pure helpers (escapeHtml, safeHref, stripMdExtension, isImagePath,
+// isExternalUrl, imageExtFromMime, uniqueNameFromTaken, renderWikilinkEmbed)
+// live in markdown-helpers.js — loaded before this file as a global script —
+// so they're available on `window` and as identifiers via the global scope.
+
+function resolveAssetUrl(rawHref) {
+  const safe = safeHref(rawHref);
+  if (!safe) return "";
+  if (isExternalUrl(safe)) return safe;
+  let rel = safe.replace(/^\/+/, "");
+  if (!rel.includes("/")) {
+    if (state.assetIndex) {
+      const found = state.assetIndex.get(rel.toLowerCase());
+      if (found) rel = found;
+    } else {
+      ensureAssetIndexAndRerender();
+    }
+  }
+  if (state.mode === "server") {
+    return `/api/file?path=${encodeURIComponent(rel)}`;
+  }
+  return "";
 }
 
-function safeHref(href) {
-  const raw = (href || "").trim();
-  if (!raw) return "";
-  const lower = raw.toLowerCase();
-  if (lower.startsWith("javascript:")) return "";
-  if (lower.startsWith("data:")) return "";
-  if (lower.startsWith("vbscript:")) return "";
-  return raw;
+function ensureAssetIndexAndRerender() {
+  if (state.assetIndex || state.fileIndexPromise) return;
+  const fileAtTrigger = state.activeFile;
+  ensureFileIndex()
+    .then(() => {
+      if (!previewEl.hidden && state.activeFile && state.activeFile === fileAtTrigger) {
+        previewEl.innerHTML = `<div class="preview-body">${renderMarkdownBasic(editorEl.value)}</div>`;
+      }
+    })
+    .catch(() => {});
 }
 
-function stripMdExtension(pathStr) {
-  const s = (pathStr || "").toString();
-  return s.toLowerCase().endsWith(".md") ? s.slice(0, -3) : s;
+function isImageFile(file) {
+  if (!file) return false;
+  if (file.type && imageExtFromMime(file.type)) return true;
+  return isImagePath(file.name || "");
+}
+
+function dataTransferIsFileDrag(dt) {
+  if (!dt || !dt.types) return false;
+  for (const t of dt.types) {
+    if (t === "Files") return true;
+  }
+  return false;
+}
+
+function pasteTimestamp() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = (reader.result || "").toString();
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error("Read failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function insertAtCursor(textarea, insertion) {
+  textarea.focus();
+  const start = textarea.selectionStart ?? textarea.value.length;
+  const end = textarea.selectionEnd ?? textarea.value.length;
+  const value = textarea.value;
+  textarea.value = value.slice(0, start) + insertion + value.slice(end);
+  const newPos = start + insertion.length;
+  textarea.selectionStart = textarea.selectionEnd = newPos;
+  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+async function ensureUniqueAssetName(baseName) {
+  const taken = new Set();
+  try {
+    const entries = await listDir("");
+    for (const e of entries) taken.add((e.name || "").toLowerCase());
+  } catch {}
+  return uniqueNameFromTaken(baseName, taken);
+}
+
+async function importImageFile(file, { useTimestamp }) {
+  if (!isImageFile(file)) {
+    setStatus(`Skipped: ${file.name || "non-image"}`);
+    return;
+  }
+  if (state.mode !== "server") {
+    setStatus("Image upload not yet supported in this mode.");
+    return;
+  }
+  if (!state.activeFile) {
+    setStatus("Open a note first to insert an image.");
+    return;
+  }
+  const mimeExt = imageExtFromMime(file.type);
+  const nameMatch = (file.name || "").match(/\.([a-z0-9]+)$/i);
+  const nameExt = nameMatch ? nameMatch[1].toLowerCase() : null;
+  const ext = mimeExt || nameExt || "png";
+  const requested = useTimestamp || !file.name
+    ? `Pasted image ${pasteTimestamp()}.${ext}`
+    : file.name;
+  const finalName = await ensureUniqueAssetName(requested);
+  setStatus(`Uploading ${finalName}…`);
+  const base64 = await fileToBase64(file);
+  await apiSend("PUT", "/api/write", { path: finalName, content: base64, encoding: "base64" });
+  invalidateFileIndex();
+  insertAtCursor(editorEl, `![[${finalName}]]\n`);
+  setStatus(`Inserted: ${finalName}`);
 }
 
 function hasExtension(pathStr) {
@@ -570,6 +664,7 @@ async function ensureFileIndex() {
 
   state.fileIndexPromise = (async () => {
     const index = new Map();
+    const assets = new Map();
     const walk = async (dir) => {
       const entries = await listDir(dir);
       for (const entry of entries) {
@@ -579,15 +674,19 @@ async function ensureFileIndex() {
         }
         if (entry.type !== "file") continue;
         const lower = entry.name.toLowerCase();
-        if (!lower.endsWith(".md")) continue;
-        const key = stripMdExtension(entry.name).toLowerCase();
-        const existing = index.get(key);
-        if (existing) existing.push(entry.path);
-        else index.set(key, [entry.path]);
+        if (lower.endsWith(".md")) {
+          const key = stripMdExtension(entry.name).toLowerCase();
+          const existing = index.get(key);
+          if (existing) existing.push(entry.path);
+          else index.set(key, [entry.path]);
+        } else if (isImagePath(entry.name)) {
+          if (!assets.has(lower)) assets.set(lower, entry.path);
+        }
       }
     };
     await walk("");
     state.fileIndex = index;
+    state.assetIndex = assets;
     state.fileIndexPromise = null;
     return index;
   })();
@@ -598,6 +697,7 @@ async function ensureFileIndex() {
 function invalidateFileIndex() {
   state.fileIndex = null;
   state.fileIndexPromise = null;
+  state.assetIndex = null;
 }
 
 async function openWikiLinkTarget(target) {
@@ -664,15 +764,9 @@ function renderMarkdownBasic(md) {
     // Inline code first to avoid parsing tags/links inside it.
     s = s.replaceAll(/`([^`]+)`/g, (_m, code) => tokenFor(`<code>${escapeHtml(code)}</code>`));
 
-    s = s.replaceAll(/\[\[([^\]]+)\]\]/g, (_m, inner) => {
-      const [left, ...rest] = (inner || "").split("|");
-      const targetRaw = (left || "").trim();
-      const labelRaw = (rest.length ? rest.join("|") : left || "").trim();
-      const fileTarget = targetRaw.split("#")[0].trim();
-      if (!fileTarget) return escapeHtml(labelRaw || targetRaw || "");
-      const data = encodeURIComponent(fileTarget);
-      const labelHtml = escapeHtml(labelRaw || targetRaw);
-      return tokenFor(`<a href="#" data-wikilink="${escapeHtml(data)}">${labelHtml}</a>`);
+    s = s.replaceAll(/(!?)\[\[([^\]]+)\]\]/g, (_m, bang, inner) => {
+      const result = renderWikilinkEmbed(bang, inner, resolveAssetUrl);
+      return result.kind === "literal" ? result.html : tokenFor(result.html);
     });
 
     // Obsidian tags: #tag or #tag/sub-tag
@@ -687,9 +781,9 @@ function renderMarkdownBasic(md) {
     s = s.replaceAll(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     s = s.replaceAll(/\*([^*]+)\*/g, "<em>$1</em>");
     s = s.replaceAll(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt, href) => {
-      const safe = safeHref(href);
-      if (!safe) return "";
-      const srcEsc = escapeHtml(safe);
+      const url = resolveAssetUrl(href);
+      if (!url) return "";
+      const srcEsc = escapeHtml(url);
       const altEsc = escapeHtml((alt || "").toString());
       return `<img src="${srcEsc}" alt="${altEsc}" loading="lazy" />`;
     });
@@ -865,7 +959,7 @@ function showPreview() {
   const isMd = state.activeFile ? state.activeFile.toLowerCase().endsWith(".md") : false;
   previewEl.innerHTML = state.activeFile
     ? isMd
-      ? renderMarkdownBasic(content)
+      ? `<div class="preview-body">${renderMarkdownBasic(content)}</div>`
       : `<div class="muted">File not supported</div>`
     : `<div class="muted">Select a file on the left…</div>`;
 }
@@ -2015,6 +2109,48 @@ editorEl.addEventListener("input", () => {
   if (!state.activeFile) return;
   setDirty(editorEl.value !== state.activeFileContent);
   if (state.dirty) scheduleAutosave();
+});
+
+document.addEventListener("dragover", (e) => {
+  if (!dataTransferIsFileDrag(e.dataTransfer)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+});
+
+document.addEventListener("drop", async (e) => {
+  if (!dataTransferIsFileDrag(e.dataTransfer)) return;
+  e.preventDefault();
+  const files = [...(e.dataTransfer.files || [])].filter(isImageFile);
+  if (files.length === 0) {
+    setStatus("Drop ignored: no supported image files.");
+    return;
+  }
+  if (editorEl.hidden) showEditor({ focus: true });
+  for (const file of files) {
+    try {
+      await importImageFile(file, { useTimestamp: false });
+    } catch (err) {
+      setStatus(`Error: ${err.message}`);
+      return;
+    }
+  }
+});
+
+editorEl.addEventListener("paste", async (e) => {
+  const items = [...((e.clipboardData && e.clipboardData.items) || [])];
+  const imageItems = items.filter((it) => it.kind === "file" && (it.type || "").startsWith("image/"));
+  if (imageItems.length === 0) return;
+  e.preventDefault();
+  for (const it of imageItems) {
+    const file = it.getAsFile();
+    if (!file) continue;
+    try {
+      await importImageFile(file, { useTimestamp: true });
+    } catch (err) {
+      setStatus(`Error: ${err.message}`);
+      return;
+    }
+  }
 });
 
 editorEl.addEventListener("blur", () => {
